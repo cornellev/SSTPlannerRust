@@ -32,6 +32,7 @@ pub struct Planner {
     pub last_improvement:usize,//LAst iter when frontier actually advances
     pub iter_count: usize,//Total iters so far
     pub ref_front:f32,
+    pub last_good_h:32
 
 }
 
@@ -175,7 +176,7 @@ impl Planner {
 let grid = GoalGrid::new(sdf, self.goal, 0.5, 0.55);
 let s = self.tree.nodes[0].state; //Root node coords in world coords
 let h = grid.at(s.x, s.y).unwrap_or(f32::INFINITY);
-self.ref_h = h;
+self.last_good_h = h;
 
 self.goal_grid = Some(grid);
 if h.is_finite(){
@@ -192,8 +193,8 @@ fn note_frontier(&mut self) {
         Some((_, fh)) if h >= fh => {}
         _ => self.frontier = Some((i, h)),
         }
-    if h < self.ref_h - 1.0 {//I count real improvements as 1 better than some old best
-        self.ref_h = h;
+    if h < self.last_good_h - 1.0 {//I count real improvements as 1 better than some old best
+        self.last_good_h = h;
         self.last_improvement = self.iter_count;
     }
 
