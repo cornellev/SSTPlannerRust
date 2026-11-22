@@ -32,7 +32,7 @@ impl Default for VehicleParams {
             max_lat_accel: 2.0,
             wheelbase: 0.6,
             footprint_radius: 0.4,
-            safety_margin: 0.2,
+            safety_margin: 0.05,
             footprint_offsets:[0.1, 0.5, 0.9],
             plan_dt:1.0/80.0,
             check_spacing:0.25,

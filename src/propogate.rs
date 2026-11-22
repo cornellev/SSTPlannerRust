@@ -146,10 +146,10 @@ mod tests {
     fn obstacle_ahead_blocks_the_edge() {
         let p = VehicleParams::default();
         let mut g = open_map();
-        // wall at x = 6.8 m: the front circle reaches 6.4 m by the end of the edge,
-        // which is closer than radius + margin (0.6 m)
+        // wall at x = 6.6 m: the front circle reaches 6.4 m by the end of the edge,
+        // which is closer than radius + margin (0.45 m)
         for r in 90..110 {
-            g.set(68, r, OCCUPIED);
+            g.set(66, r, OCCUPIED);
         }
         let sdf = sdf_of(&g);
         let ctl = Control { accel: 0.0, steer_rate: 0.0, frames: 40 };

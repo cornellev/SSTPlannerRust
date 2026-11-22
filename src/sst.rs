@@ -7,6 +7,7 @@ use crate::sampler::{random_control, random_state, SamplerParams};
 use crate::state::State;
 use crate::state_distance::DistanceWeights;
 use crate::witness::WitnessMap;
+use crate::grid_goal::GoalGrid;
 
 //Are we sampling the entire map or just a disk
 #[derive(Debug, Clone, Copy)]
@@ -22,7 +23,16 @@ pub struct Planner {
     pub goal: (f32, f32),
     pub goal_radius: f32,   // epsilon ball, we are almsot there
     pub goal_bias: f32,     // We want to make it a bit more likely that the sample is literally in the target
-    pub region: SampleRegion
+    pub region: SampleRegion,
+    pub goal_grid: Option<GoalGrid>,
+    pub frontier: Option<(usize, f32)>,
+    pub frontier_prob:f32,
+    pub stuck_prob: f32, 
+    pub frontier_radius: f32,
+    pub last_improvement:usize,//LAst iter when frontier actually advances
+    pub iter_count: usize,//Total iters so far
+    pub ref_front:f32,
+
 }
 
 impl Planner {
@@ -55,18 +65,33 @@ impl Planner {
             goal,
             goal_radius: 0.5,
             goal_bias: 0.1,
-            region: SampleRegion::WholeMap, 
-
+            region: SampleRegion::WholeMap,
+            goal_grid: None,
+            frontier: None,
+            frontier_prob: 0.8,
+            stuck_prob: 0.5,
+            frontier_radius: 10.0,
+            last_improvement: 0,
+            iter_count: 0,
         }
     }
     // a single iteration of SST which returns true if the tree grew
     pub fn iterate<R: Rng>(&mut self, sdf: &DistanceField, rng: &mut R) -> bool {
-        let sample = if rng.random::<f32>() < self.goal_bias {
-            State { x: self.goal.0, y: self.goal.1, heading: 0.0, speed: 0.0, steering: 0.0 }//Only x and y matter for this sample
+        self.iter_count+=1;
+        let stalled = self.iter_count - self.last_improvement > 15000;
+        let prob = if stalled { self.stuck_prob } else { self.frontier_prob };
+        let use_frontier = self.frontier.is_some() && rng.random::<f32>() < prob;
+
+        let sample = if use_frontier {
+        let (i, _) = self.frontier.unwrap();
+        let s = self.tree.nodes[i].state;
+        random_state((s.x, s.y), self.frontier_radius, sdf, &self.params, rng)
+        } else if rng.random::<f32>() < self.goal_bias {
+        State { x: self.goal.0, y: self.goal.1, heading: 0.0, speed: 0.0, steering: 0.0 }//Only x and y matter for this sample
         } else {
             let (center, radius) = match self.region {
-                SampleRegion::WholeMap => map_disk(sdf),
-                SampleRegion::Disk { center, radius } => (center, radius),
+            SampleRegion::WholeMap => map_disk(sdf),
+            SampleRegion::Disk { center, radius } => (center, radius),
             };
             random_state(center, radius, sdf, &self.params, rng)
         };
@@ -94,7 +119,11 @@ impl Planner {
             active: true,
         };
         //Try to add to witness map
-         self.witnesses.try_add(&mut self.tree, node).is_some()
+         let grew = self.witnesses.try_add(&mut self.tree, node).is_some();
+         if grew{
+            self.note_frontier();
+         }
+         grew
     }
 
     // Cheapest active node within goal_radius of the goal.
@@ -113,6 +142,17 @@ impl Planner {
         }
         best
 }
+    pub fn swap_goal_grid(&mut self, g: GoalGrid){
+        let mut best: Option<(usize, f32)> = None;
+        for(i, n) in self.tree.nodes.iter().enumerate(){
+            if !n.active{continue;}
+            if let Some(h) = g.at(n.state.x,n.state.y).filter(|h| h.is_finite()){
+                if best.map_or(true, |(_, bh)|h<bh){best = Some((i,h));}
+            }
+        }
+        self.goal_grid = Some(g);
+        self.frontier = best;
+    }
 
     // Node indices from the root to `idx`.
     pub fn extract_path(&self, idx: usize) -> Vec<usize> {
@@ -128,6 +168,37 @@ impl Planner {
     pub fn sample_whole_map(&mut self) {
         self.region = SampleRegion::WholeMap;
     }
+
+    pub fn enable_frontier(&mut self, sdf: &DistanceField){//Defines the goal_grid object for this planner
+
+        
+let grid = GoalGrid::new(sdf, self.goal, 0.5, 0.55);
+let s = self.tree.nodes[0].state; //Root node coords in world coords
+let h = grid.at(s.x, s.y).unwrap_or(f32::INFINITY);
+self.ref_h = h;
+
+self.goal_grid = Some(grid);
+if h.is_finite(){
+self.frontier = Some((0, h));}
+
+    }
+//Call every time a new node is added if we are using frontier mode
+fn note_frontier(&mut self) {
+    let i = self.tree.len() - 1;//The new node in tree
+    let s = self.tree.nodes[i].state;
+    let Some(g) = &self.goal_grid else { return };
+    let Some(h) = g.at(s.x, s.y).filter(|h| h.is_finite()) else { return };//Get coords in terms of djikstra's grid
+    match self.frontier {
+        Some((_, fh)) if h >= fh => {}
+        _ => self.frontier = Some((i, h)),
+        }
+    if h < self.ref_h - 1.0 {//I count real improvements as 1 better than some old best
+        self.ref_h = h;
+        self.last_improvement = self.iter_count;
+    }
+
+}
+
 
 
     
