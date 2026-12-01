@@ -8,6 +8,7 @@ use crate::state::State;
 use crate::state_distance::DistanceWeights;
 use crate::witness::WitnessMap;
 use crate::grid_goal::GoalGrid;
+use crate::moves::{self, MoveWeights};
 
 //Are we sampling the entire map or just a disk
 #[derive(Debug, Clone, Copy)]
@@ -32,7 +33,9 @@ pub struct Planner {
     pub last_improvement:usize,//LAst iter when frontier actually advances
     pub iter_count: usize,//Total iters so far
     pub ref_front:f32,
-    pub last_good_h:32
+    pub last_good_h:32,
+    pub moves: MoveWeights, //prob of the blooming moves defauly is 0 all whicvh is normal SST
+
 
 }
 
@@ -74,6 +77,9 @@ impl Planner {
             frontier_radius: 10.0,
             last_improvement: 0,
             iter_count: 0,
+            moves: MoveWeights::default(),
+
+            
         }
     }
     // a single iteration of SST which returns true if the tree grew
@@ -97,18 +103,36 @@ impl Planner {
             random_state(center, radius, sdf, &self.params, rng)
         };
 
-        let parent = self.witnesses.best_near(&self.tree, &sample)
+        let parent0 = self.witnesses.best_near(&self.tree, &sample)
             .unwrap_or_else(|| self.witnesses.nearest_active(&sample).unwrap());
-        let chosenNode = self.tree.nodes[parent];
+        let chain = match moves::pick(&self.moves, rng){
+            Some(m) => moves::run(m, &self.tree.nodes[parent0].state, sdf, &self.params, &[], 4.0, rng),
+            None => None,
+        }
 
-        let warm = chosenNode.state.speed.abs() < 0.1;//If nearly stopped we wanna accelerate
-        let ctrl = random_control(&chosenNode.state, &self.params, &self.sampler, rng, warm);
-
-        // check if safe path
-        let edge = match propagate(&chosenNode.state, &ctrl, sdf, &self.params) {
-            Some(e) => e,
-            None => return false,
+        let (parent, ctrl, edge) = match chain {
+            Some(ch) => {
+                let mut parent = parent0;
+                for (c, e) in ch.pre {                       // the "straighten the wheel" edge becomes a plain tree node
+                    let pn = self.tree.nodes[parent];
+                    parent = self.tree.add_node(Node {
+                        state: e.end, parent: Some(parent), cost: pn.cost + e.cost,
+                        time: pn.time + e.time, control: c, active: false,
+                    });
+                }
+                (parent, ch.last.0, ch.last.1)               // the final edge goes through try_add below, as before
+            }
+            None => {
+                let chosen = self.tree.nodes[parent0];
+                let warm = chosen.state.speed.abs() < 0.1;
+                let ctrl = random_control(&chosen.state, &self.params, &self.sampler, rng, warm);
+                match propagate(&chosen.state, &ctrl, sdf, &self.params) {
+                    Some(e) => (parent0, ctrl, e),
+                    None => return false,
+                }
+            }
         };
+let chosenNode = self.tree.nodes[parent];
 
         // Create the new node from the resul
         let node = Node {
@@ -199,6 +223,18 @@ fn note_frontier(&mut self) {
     }
 
 }
+//Iterates half a metter by half meter and checks if it is clear
+fn free_space_ahead(&self, s: &State, sdf: &DistanceField, max: f32) -> f32 {
+    let (sn, cs) = s.heading.sin_cos();
+    let mut d = 0.0;
+    while d + 0.5 <= max {
+        let nd = d + 0.5;
+        if sdf.pose_clear(&self.params, s.x + nd * cs, s.y + nd * sn, s.heading).is_none() { break; }
+        d = nd;
+    }
+    d
+}
+
 
 
 

@@ -11,3 +11,4 @@ pub mod sst;
 pub mod grid_goal;
 pub mod goal_mod_grid;
 pub mod connect;
+pub mod moves;
