@@ -6,3 +6,12 @@ edition = "2024"
 [dependencies]
 rand = "0.10.3"
 rand_distr = "0.6.0"
+zenoh = "1.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+prost.workspace = true
+cev-interfaces.workspace = true
+cev-config.workspace = true
+
+[[bin]]
+name = "sst_node"
+path = "src/bin/sst_node.rs"
