@@ -9,6 +9,7 @@ use crate::state_distance::DistanceWeights;
 use crate::witness::WitnessMap;
 use crate::grid_goal::GoalGrid;
 use crate::moves::{self, MoveWeights};
+use crate::blocked::BBox;
 
 //Are we sampling the entire map or just a disk
 #[derive(Debug, Clone, Copy)]
@@ -32,8 +33,7 @@ pub struct Planner {
     pub frontier_radius: f32,
     pub last_improvement:usize,//LAst iter when frontier actually advances
     pub iter_count: usize,//Total iters so far
-    pub ref_front:f32,
-    pub last_good_h:32,
+    pub last_good_h:f32,
     pub moves: MoveWeights, //prob of the blooming moves defauly is 0 all whicvh is normal SST
 
 
@@ -78,6 +78,7 @@ impl Planner {
             last_improvement: 0,
             iter_count: 0,
             moves: MoveWeights::default(),
+            last_good_h: f32::MAX,
 
             
         }
@@ -108,7 +109,7 @@ impl Planner {
         let chain = match moves::pick(&self.moves, rng){
             Some(m) => moves::run(m, &self.tree.nodes[parent0].state, sdf, &self.params, &[], 4.0, rng),
             None => None,
-        }
+        };
 
         let (parent, ctrl, edge) = match chain {
             Some(ch) => {
@@ -120,7 +121,7 @@ impl Planner {
                         time: pn.time + e.time, control: c, active: false,
                     });
                 }
-                (parent, ch.last.0, ch.last.1)               // the final edge goes through try_add below, as before
+                (parent, ch.last.0, ch.last.1)               // the final edge egts added to tree
             }
             None => {
                 let chosen = self.tree.nodes[parent0];
@@ -168,15 +169,8 @@ let chosenNode = self.tree.nodes[parent];
         best
 }
     pub fn swap_goal_grid(&mut self, g: GoalGrid){
-        let mut best: Option<(usize, f32)> = None;
-        for(i, n) in self.tree.nodes.iter().enumerate(){
-            if !n.active{continue;}
-            if let Some(h) = g.at(n.state.x,n.state.y).filter(|h| h.is_finite()){
-                if best.map_or(true, |(_, bh)|h<bh){best = Some((i,h));}
-            }
-        }
         self.goal_grid = Some(g);
-        self.frontier = best;
+        self.recompute_frontier();
     }
 
     // Node indices from the root to `idx`.
@@ -222,23 +216,102 @@ fn note_frontier(&mut self) {
         self.last_improvement = self.iter_count;
     }
 
-}
-//Iterates half a metter by half meter and checks if it is clear
-fn free_space_ahead(&self, s: &State, sdf: &DistanceField, max: f32) -> f32 {
-    let (sn, cs) = s.heading.sin_cos();
-    let mut d = 0.0;
-    while d + 0.5 <= max {
-        let nd = d + 0.5;
-        if sdf.pose_clear(&self.params, s.x + nd * cs, s.y + nd * sn, s.heading).is_none() { break; }
-        d = nd;
+}//Use the new SDF to recompute the current frontier 
+    fn recompute_frontier(&mut self){
+        self.frontier = None;
+        let Some(g) = &self.goal_grid else {return };//Can't compute if no goal grid
+        let mut best: Option<(usize, f32)> =None;
+        for(i,n) in self.tree.nodes.iter().enumerate(){
+            let Some(h) = g.at(n.state.x, n.state.y).filter(|h| h.is_finite())else {continue};
+                if best.map_or(true, |(_, bh)|h<bh){
+                    best = Some((i,h));
+                }
+            
+        }
+        self.frontier = best;
+        if let Some((_, h)) = best{
+            self.last_good_h = h;
+            self.last_improvement = self.iter_count;
+        }
     }
-    d
-}
+
+    /// Delete every node with keep[i] == false and renumber the rest.
+    /// A kept node's parent must also be kept, except the node that becomes the new root (parent set to None first).
+    pub fn compact(&mut self, keep: &[bool]) {
+        let mut new_index: Vec<Option<usize>> = vec![None; self.tree.nodes.len()];
+        let mut nodes = Vec::with_capacity(self.tree.nodes.len());
+        for (i, n) in self.tree.nodes.iter().enumerate() {
+            if !keep[i] { continue; }
+            new_index[i] = Some(nodes.len());
+            let mut n = *n;
+            n.parent = n.parent.map(|p| new_index[p].expect("kept node's parent was deleted"));
+            nodes.push(n);
+        }
+        assert!(!nodes.is_empty() && nodes[0].parent.is_none(), "the first kept node must be the root");
+        self.tree.nodes = nodes;
+        self.witnesses.remap(&new_index);
+        self.tree.nodes[0].active = true;
+        // the root always needs a witness, otherwise nearest_active can find nothing
+        if !self.witnesses.witnesses.iter().any(|w| w.rep == 0) {
+            self.witnesses.registerRoot(&self.tree);
+        }
+        // same goal grid, so keep the progress record: rerooting every second must not reset the stuck timer
+        let (h, it) = (self.last_good_h, self.last_improvement);
+        self.recompute_frontier();
+        self.last_good_h = h;
+        self.last_improvement = it;
+    }
+
+    /// Delete nodes whose edge no longer fits the new map, plus all their descendants.
+    /// `area` is the box around newly lethal cells (None = nothing new, do nothing). Returns how many were deleted.
+    pub fn invalidate(&mut self, sdf: &DistanceField, area: Option<&BBox>) -> usize {
+        let Some(bb) = area else { return 0 };
+        let m = self.params.footprint_radius + self.params.footprint_offsets[2] + 1.0;   // car reach + slack for curved edges
+        let n = self.tree.nodes.len();
+        let mut keep = vec![true; n];
+        for i in 1..n {
+            let node = self.tree.nodes[i];
+            let p = node.parent.unwrap();
+            if !keep[p] { keep[i] = false; continue; }            // parent deleted -> child goes too
+            let ps = self.tree.nodes[p].state;
+            if edge_near(&ps, &node.state, bb, m)
+                && propagate(&ps, &node.control, sdf, &self.params).is_none() {
+                keep[i] = false;
+            }
+        }
+        let dead = keep.iter().filter(|k| !**k).count();
+        if dead > 0 { self.compact(&keep); }
+        dead
+    }
+
+    /// Make `new_root` the root (the car has reached it): keep only it and its descendants.
+    /// Costs and times are shifted so the new root has cost 0 and time 0.
+    pub fn reroot(&mut self, new_root: usize) {
+        if new_root == 0 { return; }
+        let n = self.tree.nodes.len();
+        let mut keep = vec![false; n];
+        keep[new_root] = true;
+        for i in new_root + 1..n {                                // children always come after their parent
+            if let Some(p) = self.tree.nodes[i].parent { if keep[p] { keep[i] = true; } }
+        }
+        let (c0, t0) = (self.tree.nodes[new_root].cost, self.tree.nodes[new_root].time);
+        self.tree.nodes[new_root].parent = None;
+        for i in new_root..n {
+            if keep[i] { self.tree.nodes[i].cost -= c0; self.tree.nodes[i].time -= t0; }
+        }
+        self.compact(&keep);
+    }
 
 
 
 
     
+}
+
+/// Does the straight line between two states, grown by `m` metres, touch the box?
+fn edge_near(a: &State, b: &State, bb: &BBox, m: f32) -> bool {
+    a.x.min(b.x) - m <= bb.x1 && a.x.max(b.x) + m >= bb.x0 &&
+    a.y.min(b.y) - m <= bb.y1 && a.y.max(b.y) + m >= bb.y0
 }
 
 //The most brain dead way to make sure the disk covers entire map
@@ -440,5 +513,96 @@ mod tests {
         for (x, y) in [(0.0, 0.0), (20.0, 0.0), (0.0, 20.0), (20.0, 20.0)] {
             assert!(((x - cx).powi(2) + (y - cy as f32).powi(2)).sqrt() <= r + 1e-3);
         }
+    }
+
+    // tree is well formed: root at 0, parents before children, witness reps in range, root has a witness
+    fn check_tree(p: &Planner) {
+        assert!(p.tree.nodes[0].parent.is_none());
+        for (i, n) in p.tree.nodes.iter().enumerate().skip(1) {
+            let par = n.parent.expect("non-root node without parent");
+            assert!(par < i);
+        }
+        for w in &p.witnesses.witnesses { assert!(w.rep < p.tree.len()); }
+        assert!(p.witnesses.witnesses.iter().any(|w| w.rep == 0));
+        if let Some((f, _)) = p.frontier { assert!(f < p.tree.len()); }
+    }
+
+    #[test]
+    fn compact_removes_a_leaf_and_keeps_the_tree_valid() {
+        let sdf = open_grid().to_distance_field(OCCUPIED, 2.0, true);
+        let mut p = planner();
+        run(&mut p, &sdf, 2000, 3);
+        let n = p.tree.len();
+        // find a leaf (no node has it as parent)
+        let leaf = (1..n).rev().find(|&i| !p.tree.nodes.iter().any(|m| m.parent == Some(i))).unwrap();
+        let mut keep = vec![true; n];
+        keep[leaf] = false;
+        p.compact(&keep);
+        assert_eq!(p.tree.len(), n - 1);
+        check_tree(&p);
+        run(&mut p, &sdf, 500, 4); // still grows afterwards
+    }
+
+    #[test]
+    fn invalidate_with_no_new_obstacles_does_nothing() {
+        let sdf = open_grid().to_distance_field(OCCUPIED, 2.0, true);
+        let mut p = planner();
+        run(&mut p, &sdf, 2000, 5);
+        let n = p.tree.len();
+        assert_eq!(p.invalidate(&sdf, None), 0);
+        assert_eq!(p.tree.len(), n);
+    }
+
+    #[test]
+    fn invalidate_deletes_everything_crossing_a_new_wall() {
+        let mut g = open_grid();
+        let sdf = g.to_distance_field(OCCUPIED, 2.0, true);
+        let mut p = planner();
+        run(&mut p, &sdf, 4000, 6);
+        // a new wall across the map at x = 8 m, with a gap nowhere
+        let mut changes = Vec::new();
+        for r in 0..200 {
+            for c in 80..83 { changes.push(crate::blocked::CellChange { col: c, row: r, old: FREE, new: OCCUPIED }); }
+        }
+        let area = crate::blocked::apply_changes(&mut g, &changes);
+        assert!(area.is_some());
+        let sdf2 = g.to_distance_field(OCCUPIED, 2.0, true);
+        let dead = p.invalidate(&sdf2, area.as_ref());
+        assert!(dead > 0, "tree crossed x=8 before the wall, so something must die");
+        check_tree(&p);
+        // every surviving edge is valid on the new map
+        for i in 1..p.tree.len() {
+            let n = p.tree.nodes[i];
+            let ps = p.tree.nodes[n.parent.unwrap()].state;
+            assert!(propagate(&ps, &n.control, &sdf2, &p.params).is_some(), "node {i} survived but collides");
+        }
+        // and nothing is left beyond the wall
+        assert!(p.tree.nodes.iter().all(|n| n.state.x < 8.0));
+    }
+
+    #[test]
+    fn reroot_keeps_only_the_subtree_and_rebases_costs() {
+        let sdf = open_grid().to_distance_field(OCCUPIED, 2.0, true);
+        let mut p = planner();
+        run(&mut p, &sdf, 3000, 7);
+        // pick a node a few levels deep that has children
+        let r = (1..p.tree.len()).find(|&i| p.tree.path_to_root(i).len() >= 4
+            && p.tree.nodes.iter().any(|m| m.parent == Some(i))).unwrap();
+        let old_state = p.tree.nodes[r].state;
+        // count r's subtree
+        let mut in_sub = vec![false; p.tree.len()];
+        in_sub[r] = true;
+        for i in r + 1..p.tree.len() {
+            if let Some(q) = p.tree.nodes[i].parent { if in_sub[q] { in_sub[i] = true; } }
+        }
+        let expect = in_sub.iter().filter(|b| **b).count();
+        p.reroot(r);
+        assert_eq!(p.tree.len(), expect);
+        check_tree(&p);
+        let root = p.tree.nodes[0];
+        assert_eq!((root.state.x, root.state.y), (old_state.x, old_state.y));
+        assert_eq!((root.cost, root.time), (0.0, 0.0));
+        assert!(p.tree.nodes.iter().all(|n| n.cost >= -1e-4 && n.time >= -1e-4));
+        run(&mut p, &sdf, 500, 8); // still grows afterwards
     }
 }

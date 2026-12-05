@@ -144,7 +144,18 @@ impl WitnessMap{
         closest.map(|(rep, _)| rep)
 }
 
-
+    /// Tree indices changed because nodes were deleted. new_index[old] = Some(new) if that node survived.
+    /// Witnesses whose representative was deleted are dropped, and the spatial hash is rebuilt.
+    pub fn remap(&mut self, new_index: &[Option<usize>]) {
+        let old = std::mem::take(&mut self.witnesses);
+        self.hash.cells.clear();
+        for w in old {
+            let Some(rep) = new_index[w.rep] else { continue };
+            let id = self.witnesses.len();
+            self.hash.insert(id, w.state.x, w.state.y);
+            self.witnesses.push(Witness { state: w.state, rep });
+        }
+    }
 
     pub fn registerRoot(&mut self, tree: &Tree){
         let state = tree.nodes[0].state;

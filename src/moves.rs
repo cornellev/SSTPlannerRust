@@ -1,6 +1,4 @@
-//! Moves library: extra "blooming" moves SST can try on top of its random controls.
-//!
-//! Every move takes the state of the node SST picked and returns a `Chain`:
+//! Each move takes the state SST picked and returns a `Chain`:
 //!   * `pre`  - edges that must become ordinary tree nodes first (e.g. "straighten the wheel", the first parts of a lane change),
 //!   * `last` - the final edge. Give THIS one to SST's normal witness filter (`try_add`) like a random edge.
 //! A move returns `None` when it does not apply or would collide, and SST then just does a plain random control.
