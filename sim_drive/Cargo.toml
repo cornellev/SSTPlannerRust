@@ -1,0 +1,27 @@
+[package]
+name = "sim_drive"
+version = "0.1.0"
+edition = "2021"
+publish = false
+# `cargo run` keeps running the sim driver; the real-car program is `cargo run --bin car_drive`
+default-run = "sim_drive"
+
+# Drives the ev-sim onboarding car with the SST planner over Zenoh/Protobuf.
+# Kept out of the planner crate so the planner library never depends on Zenoh.
+
+[dependencies]
+sst_planner = { path = ".." }
+# Transport, run_info/lease handling and the generated cev.onboarding.v1 messages.
+cev-onboarding = { git = "https://github.com/cornellev/auto-onboarding-fa26", rev = "370c955185380b0f7831586bee4aad6d7b3bf3b2" }
+rand = "0.10.3"
+ctrlc = { version = "3", features = ["termination"] }
+# for --launch: the simulator's own Rust client (same revision cev-onboarding uses) and its HTTP/JSON pieces
+simcontrol = { git = "https://github.com/cornellev/ev-sim", rev = "ace5112f7f2bc6c14f834fcd1973c40cb4e09e62" }
+ureq = { version = "3.5", features = ["json"] }
+serde_json = "1"
+# car_drive (the real car): the car's messages (cev-interfaces, planning.proto from PR #5) and Zenoh directly.
+# Same zenoh/prost versions cev-onboarding uses. transport_udp: the car's stack opens Zenoh in peer mode with the
+# default config (multicast scouting).
+cev-interfaces = { git = "https://github.com/cornellev/cev-interfaces", rev = "96c8774e2ff93bca4fc6af00823c067f00af51df" }
+zenoh = { version = "=1.10.2", default-features = false, features = ["transport_tcp", "transport_udp"] }
+prost = "=0.14.4"

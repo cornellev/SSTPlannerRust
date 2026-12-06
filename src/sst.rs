@@ -35,6 +35,10 @@ pub struct Planner {
     pub iter_count: usize,//Total iters so far
     pub last_good_h:f32,
     pub moves: MoveWeights, //prob of the blooming moves defauly is 0 all whicvh is normal SST
+    /// Extra cost for every switch between driving forward and reversing (a cusp). 0 = plain time cost.
+    pub cusp_penalty: f32,
+    /// Extra cost per second spent reversing (1.0 = reversing counts double). 0 = plain time cost.
+    pub reverse_penalty: f32,
 
 
 }
@@ -78,6 +82,8 @@ impl Planner {
             last_improvement: 0,
             iter_count: 0,
             moves: MoveWeights::default(),
+            cusp_penalty: 0.0,
+            reverse_penalty: 0.0,
             last_good_h: f32::MAX,
 
             
@@ -117,7 +123,7 @@ impl Planner {
                 for (c, e) in ch.pre {                       // the "straighten the wheel" edge becomes a plain tree node
                     let pn = self.tree.nodes[parent];
                     parent = self.tree.add_node(Node {
-                        state: e.end, parent: Some(parent), cost: pn.cost + e.cost,
+                        state: e.end, parent: Some(parent), cost: pn.cost + e.cost + self.direction_cost(parent, &e),
                         time: pn.time + e.time, control: c, active: false,
                     });
                 }
@@ -139,7 +145,7 @@ let chosenNode = self.tree.nodes[parent];
         let node = Node {
             state: edge.end,
             parent: Some(parent),
-            cost: chosenNode.cost + edge.cost,
+            cost: chosenNode.cost + edge.cost + self.direction_cost(parent, &edge),
             time: chosenNode.time + edge.time,
             control: ctrl,
             active: true,
@@ -150,6 +156,30 @@ let chosenNode = self.tree.nodes[parent];
             self.note_frontier();
          }
          grew
+    }
+
+    /// Driving direction at node `i`: +1 forward, -1 reverse, 0 unknown. A node that is (nearly) stopped takes the
+    /// direction of the closest ancestor that was moving.
+    fn travel_dir(&self, mut i: usize) -> f32 {
+        for _ in 0..20 {
+            let v = self.tree.nodes[i].state.speed;
+            if v.abs() > 0.05 { return v.signum(); }
+            match self.tree.nodes[i].parent { Some(p) => i = p, None => return 0.0 }
+        }
+        0.0
+    }
+
+    /// The extra cost of adding `edge` after node `parent`: reversing time and a forward/reverse switch.
+    fn direction_cost(&self, parent: usize, edge: &crate::propogate::Edge) -> f32 {
+        if self.cusp_penalty == 0.0 && self.reverse_penalty == 0.0 { return 0.0; }
+        let mean = (self.tree.nodes[parent].state.speed + edge.end.speed) / 2.0;
+        if mean.abs() < 0.02 { return 0.0; }
+        let dir = mean.signum();
+        let mut extra = 0.0;
+        if dir < 0.0 { extra += self.reverse_penalty * edge.time; }
+        let before = self.travel_dir(parent);
+        if before != 0.0 && before != dir { extra += self.cusp_penalty; }
+        extra
     }
 
     // Cheapest active node within goal_radius of the goal.
@@ -266,7 +296,7 @@ fn note_frontier(&mut self) {
     /// `area` is the box around newly lethal cells (None = nothing new, do nothing). Returns how many were deleted.
     pub fn invalidate(&mut self, sdf: &DistanceField, area: Option<&BBox>) -> usize {
         let Some(bb) = area else { return 0 };
-        let m = self.params.footprint_radius + self.params.footprint_offsets[2] + 1.0;   // car reach + slack for curved edges
+        let m = self.params.reach_from_axle() + 1.0;   // car reach + slack for curved edges
         let n = self.tree.nodes.len();
         let mut keep = vec![true; n];
         for i in 1..n {
@@ -502,6 +532,27 @@ mod tests {
         p.focus((6.0, 10.0), 3.0);
         run(&mut p, &sdf, 500, 9);
         assert!(p.tree.len() > 1);
+    }
+
+    #[test]
+    fn cusp_and_reverse_penalties_make_reversing_paths_cost_more() {
+        let sdf = open_grid().to_distance_field(OCCUPIED, 2.0, true);
+        let mut p = planner();
+        p.cusp_penalty = 5.0;
+        p.reverse_penalty = 1.0;
+        let mut rng = StdRng::seed_from_u64(11);
+        for _ in 0..4000 { p.iterate(&sdf, &mut rng); }
+        // every reversing node pays at least its reversing time on top; a node right after a switch pays the cusp
+        let mut saw_cusp = false;
+        for i in 1..p.tree.len() {
+            let n = p.tree.nodes[i];
+            let par = p.tree.nodes[n.parent.unwrap()];
+            let mean = (par.state.speed + n.state.speed) / 2.0;
+            let extra = n.cost - par.cost;
+            if mean < -0.02 { assert!(extra > 0.0); }
+            if p.travel_dir(n.parent.unwrap()) > 0.0 && mean < -0.02 { assert!(extra >= 5.0); saw_cusp = true; }
+        }
+        assert!(saw_cusp, "the tree should contain at least one forward->reverse switch to check");
     }
 
     #[test]

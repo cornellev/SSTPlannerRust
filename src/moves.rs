@@ -17,13 +17,15 @@ pub struct Chain {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Move { Forward, Brake, Arc, LaneChange, KTurn }
+pub enum Move { Forward, Brake, Arc, LaneChange, KTurn, /// one of the LIBRARY_SIZE moves of the move library (see `library_move`)
+    Library(usize) }
 
 /// Probability per iteration of trying each move. Everything left over is a plain random control. Default = all off.
+/// `library` = probability of trying one of the 30 library moves (chosen uniformly).
 #[derive(Debug, Clone, Copy)]
-pub struct MoveWeights { pub forward: f32, pub brake: f32, pub arc: f32, pub lane_change: f32, pub k_turn: f32 }
+pub struct MoveWeights { pub forward: f32, pub brake: f32, pub arc: f32, pub lane_change: f32, pub k_turn: f32, pub library: f32 }
 impl Default for MoveWeights {
-    fn default() -> Self { MoveWeights { forward: 0.0, brake: 0.0, arc: 0.0, lane_change: 0.0, k_turn: 0.0 } }
+    fn default() -> Self { MoveWeights { forward: 0.0, brake: 0.0, arc: 0.0, lane_change: 0.0, k_turn: 0.0, library: 0.0 } }
 }
 
 /// One roll decides which move (if any) to try this iteration.
@@ -33,6 +35,7 @@ pub fn pick<R: Rng>(w: &MoveWeights, rng: &mut R) -> Option<Move> {
         if roll < p { return Some(m); }
         roll -= p;
     }
+    if roll < w.library { return Some(Move::Library(rng.random_range(0..LIBRARY_SIZE))); }
     None
 }
 
@@ -180,8 +183,125 @@ pub fn k_turn<R: Rng>(start: &State, sdf: &DistanceField, p: &VehicleParams, rng
 }
 
 /// Run one move. `lane_centres` is only used by the lane change (pass an empty slice if you have no lanes).
+// =================================================================================================================
+// THE MOVE LIBRARY: 30 structured, forward-only moves. Each is a short sequence of the car's own controls (0.25 s
+// slices that steer towards a target angle and speed within the car's limits), run through `propagate`, so collision
+// checks and limits apply exactly as for random controls. Speeds: keep the current speed, or pick up to 40% of top
+// speed from rest; steering is a share of what the car may steer at that speed (lateral-acceleration limit).
+//    0       straight into the free space ahead (`forward`)
+//    1..=16  arcs: 25/50/75/100% of the allowed steering, left/right, held 1 s or 2.5 s
+//   17..=20  lane-shift S-curves: 1 or 2 car widths, left/right, ending parallel to the start heading
+//   21..=26  heading turns: 30/60/90 deg, left/right, then straighten
+//   27..=29  speed: accelerate straight, slow to half speed, brake to a stop
+// =================================================================================================================
+
+pub const LIBRARY_SIZE: usize = 30;
+
+/// Cruising speed for a library move: the current speed, or 40% of top speed if slower than that.
+fn cruise(start: &State, p: &VehicleParams) -> f32 { start.speed.max(0.4 * p.max_speed).min(p.max_speed) }
+
+/// Build controls in 0.25 s slices: each slice heads for the (speed, steering) that `target` asks for at the current
+/// state and time, within acceleration/braking/steering-rate limits. Stops when `target` returns None or after `max_t`.
+fn drive<F: FnMut(&State, f32) -> Option<(f32, f32)>>(start: &State, max_t: f32, p: &VehicleParams, mut target: F) -> Vec<Control> {
+    let frames = ((0.25 / p.plan_dt).round() as u32).max(1);
+    let dt = frames as f32 * p.plan_dt;
+    let mut s = *start;
+    let mut t = 0.0;
+    let mut out = vec![];
+    while t < max_t {
+        let Some((v, steer)) = target(&s, t) else { break };
+        let accel = ((v - s.speed) / dt).clamp(-p.max_brake, p.max_accel);
+        let rate = ((steer - s.steering) / dt).clamp(-p.max_steer_rate, p.max_steer_rate);
+        let c = Control { accel, steer_rate: rate, frames };
+        for _ in 0..frames { s = crate::propogate::step(&s, c.accel, c.steer_rate, p); }
+        out.push(c);
+        t += dt;
+    }
+    out
+}
+
+/// Run a list of controls through `propagate` (collision-checked); all but the last become `pre` edges.
+fn chain_from(start: &State, controls: &[Control], sdf: &DistanceField, p: &VehicleParams) -> Option<Chain> {
+    let mut cur = *start;
+    let mut edges = vec![];
+    for c in controls {
+        let e = propagate(&cur, c, sdf, p)?;
+        cur = e.end;
+        edges.push((*c, e));
+    }
+    let last = edges.pop()?;
+    Some(Chain { pre: edges, last })
+}
+
+/// Heading change from `a` to `b`, wrapped to (-pi, pi].
+fn dh(a: f32, b: f32) -> f32 { let d = b - a; d.sin().atan2(d.cos()) }
+
+/// Library move `i` (0..LIBRARY_SIZE) from `start`, or None if it collides or doesn't apply.
+pub fn library_move<R: Rng>(i: usize, start: &State, sdf: &DistanceField, p: &VehicleParams, min_free: f32, rng: &mut R) -> Option<Chain> {
+    let v = cruise(start, p);
+    let controls = match i {
+        0 => return forward(start, sdf, p, min_free, rng),
+        1..=16 => {
+            let k = i - 1;
+            let frac = [0.25, 0.5, 0.75, 1.0][k % 4];
+            let side = if (k / 4) % 2 == 0 { 1.0 } else { -1.0 };
+            let hold = if k < 8 { 1.0 } else { 2.5 };
+            let steer = side * frac * max_steer_at_speed(v, p);
+            drive(start, hold, p, |_, _| Some((v, steer)))
+        }
+        17..=20 => {
+            // S-curve onto a line parallel to the start heading, `offset` to the side: steer at a point `ld` ahead on
+            // that line (pure pursuit in the start frame) until on the line and parallel, then straighten
+            let k = i - 17;
+            let side = if k < 2 { 1.0 } else { -1.0 };
+            let offset = side * [1.0, 2.0][k % 2] * 2.0 * p.footprint_radius;
+            let (sn, cs) = start.heading.sin_cos();
+            // a longer look-ahead for bigger shifts keeps the rate-limited steering from overshooting and oscillating
+            let ld = (3.0 * p.wheelbase).max(1.5 * v) + 1.5 * offset.abs();
+            let mut settled = false;
+            drive(start, 8.0, p, |s, _| {
+                if settled { return None; }
+                let (dx, dy) = (s.x - start.x, s.y - start.y);
+                let (lx, ly) = (cs * dx + sn * dy, -sn * dx + cs * dy);       // car in the start frame
+                let rel = dh(start.heading, s.heading);
+                if (ly - offset).abs() < 0.05 * offset.abs() && rel.abs() < 0.05 { settled = true; return Some((v, 0.0)); }
+                let (tx, ty) = (lx + ld, offset);                              // target on the line, ld ahead
+                let (ex, ey) = (tx - lx, ty - ly);
+                let (rs, rc) = rel.sin_cos();
+                let cy = -rs * ex + rc * ey;                                   // target's sideways offset in the car frame
+                let lim = max_steer_at_speed(v, p);
+                Some((v, (2.0 * p.wheelbase * cy / (ld * ld)).atan().clamp(-lim, lim)))
+            })
+        }
+        21..=26 => {
+            let k = i - 21;
+            let side = if k < 3 { 1.0 } else { -1.0 };
+            let turn = [30.0_f32, 60.0, 90.0][k % 3].to_radians();
+            let steer = side * 0.8 * max_steer_at_speed(v, p);
+            drive(start, 8.0, p, |s, _| {
+                // start straightening early: while the wheel unwinds (|steer| / rate seconds) the car keeps turning,
+                // on average at half its current heading rate
+                let unwind = v * s.steering.abs().tan() / p.wheelbase * (s.steering.abs() / p.max_steer_rate) / 2.0;
+                let done = side * dh(start.heading, s.heading) >= turn - unwind;
+                if done && s.steering.abs() < 0.02 { return None; }
+                Some((v, if done { 0.0 } else { steer }))
+            })
+        }
+        27 => drive(start, 2.0, p, |_, _| Some((p.max_speed, 0.0))),
+        28 => {
+            if start.speed < 0.2 { return None; }
+            let half = 0.5 * start.speed;
+            drive(start, 1.5, p, |_, _| Some((half, 0.0)))
+        }
+        29 => return brake_to_stop(start, sdf, p),
+        _ => return None,
+    };
+    chain_from(start, &controls, sdf, p)
+}
+
 pub fn run<R: Rng>(m: Move, start: &State, sdf: &DistanceField, p: &VehicleParams, lane_centres: &[f32], min_free: f32, rng: &mut R) -> Option<Chain> {
     match m {
+        Move::Library(i) => library_move(i, start, sdf, p, min_free, rng),
         Move::Forward => forward(start, sdf, p, min_free, rng),
         Move::Brake => brake_to_stop(start, sdf, p),
         Move::Arc => hold_arc(start, sdf, p, rng),
