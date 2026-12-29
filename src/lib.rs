@@ -7,6 +7,7 @@ pub mod sampler;
 pub mod state_distance;
 pub mod graph;
 pub mod witness;
+pub mod kdtree;
 pub mod sst;
 pub mod grid_goal;
 pub mod goal_mod_grid;

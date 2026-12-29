@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use crate::state::State;
 use crate::graph::{Node, Tree};
 use crate::state_distance::{state_distance, DistanceWeights};
+use crate::kdtree::KdTree;
 
 pub struct Witness{
     pub state: State,
@@ -13,6 +14,7 @@ pub struct Witness{
 pub struct WitnessMap{
     pub witnesses: Vec<Witness>,
     hash: SpatialHash,
+    kd: KdTree, // same witnesses, for nearest_active
     pub delta_s:f32,
     pub delta_bn:f32,
     pub weights: DistanceWeights,
@@ -62,6 +64,7 @@ impl WitnessMap{
         WitnessMap {
             witnesses: Vec::new(),
             hash: SpatialHash::new(cell_size),
+            kd: KdTree::new(),
             delta_s,
             delta_bn,
             weights,
@@ -88,6 +91,7 @@ impl WitnessMap{
                 let wid = self.witnesses.len();
                 self.witnesses.push(Witness { state: node.state, rep: idx });
                 self.hash.insert(wid, node.state.x, node.state.y);
+                self.kd.insert(wid, node.state.x, node.state.y);
                 Some(idx)
             }
             // otherwise replace as rep only if cheaper
@@ -127,32 +131,36 @@ impl WitnessMap{
         best
     }
     
+    /// Representative of the witness nearest to `sample` (full state distance), via the k-d tree.
+    /// Same answer as checking every witness; see kdtree.rs for why the xy-only tree can prune exactly.
     pub fn nearest_active(&self, sample: &State) -> Option<usize> {
+        let wid = self.kd.nearest(sample.x, sample.y, self.weights.positionWeight,
+            |id| state_distance(&self.witnesses[id].state, sample, &self.weights))?;
+        //Only return the index!
+        Some(self.witnesses[wid].rep)
+    }
+
+    /// The old linear scan, kept to check the k-d tree against (tests) and for timing comparisons.
+    pub fn nearest_active_linear(&self, sample: &State) -> Option<usize> {
         let mut closest: Option<(usize, f32)> = None;
         for w in &self.witnesses {
             let d = state_distance(&w.state, sample, &self.weights);
-            let closer = match closest {
-                None => true,                       
-                Some((_, bd)) => d < bd,            
-            };
-            if closer {
-                closest = Some((w.rep, d));
-            }
-
+            if closest.map_or(true, |(_, bd)| d < bd) { closest = Some((w.rep, d)); }
         }
-        //Only return the index!
         closest.map(|(rep, _)| rep)
-}
+    }
 
     /// Tree indices changed because nodes were deleted. new_index[old] = Some(new) if that node survived.
     /// Witnesses whose representative was deleted are dropped, and the spatial hash is rebuilt.
     pub fn remap(&mut self, new_index: &[Option<usize>]) {
         let old = std::mem::take(&mut self.witnesses);
         self.hash.cells.clear();
+        self.kd.clear();
         for w in old {
             let Some(rep) = new_index[w.rep] else { continue };
             let id = self.witnesses.len();
             self.hash.insert(id, w.state.x, w.state.y);
+            self.kd.insert(id, w.state.x, w.state.y);
             self.witnesses.push(Witness { state: w.state, rep });
         }
     }
@@ -162,6 +170,7 @@ impl WitnessMap{
         let wId = self.witnesses.len();
         self.witnesses.push(Witness{state, rep: 0});
         self.hash.insert(wId, state.x, state.y);
+        self.kd.insert(wId, state.x, state.y);
     }
 
 }

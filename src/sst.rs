@@ -575,6 +575,12 @@ mod tests {
         }
         for w in &p.witnesses.witnesses { assert!(w.rep < p.tree.len()); }
         assert!(p.witnesses.witnesses.iter().any(|w| w.rep == 0));
+        // the k-d tree agrees with the linear scan (also after compact / reroot rebuilt it)
+        for k in 0..50 {
+            let s = State { x: (k * 7 % 23) as f32 - 1.0, y: (k * 11 % 21) as f32 - 1.0,
+                            heading: k as f32 * 0.4 - 3.0, speed: (k % 5) as f32 - 1.0, steering: 0.0 };
+            assert_eq!(p.witnesses.nearest_active(&s), p.witnesses.nearest_active_linear(&s));
+        }
         if let Some((f, _)) = p.frontier { assert!(f < p.tree.len()); }
     }
 
